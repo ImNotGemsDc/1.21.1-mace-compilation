@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "macehelper",
+  "version": "${version}",
+  "name": "Mace Helper",
+  "description": "Just a Mace Helper",
+  "environment": "client",
+  "entrypoints": { "client": ["com.macehelper.MaceHelperClient"] },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
