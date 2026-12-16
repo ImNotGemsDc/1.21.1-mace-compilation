@@ -138,18 +138,16 @@ public class MaceHelperClient implements ClientModInitializer {
     private void tick(Minecraft mc) {
         while (menuKey.consumeClick()) mc.setScreen(new MenuScreen());
         aimOn = false;
-        Player pl = mc.player;
-        if (pl == null || mc.level == null || mc.gameMode == null) return;
+        if (mc.player == null || mc.level == null || mc.gameMode == null) return;
         if (breachBackIn >= 0 && --breachBackIn < 0) {
-            if (breachSlot >= 0) pl.getInventory().selected = breachSlot;
+            if (breachSlot >= 0) mc.player.getInventory().selected = breachSlot;
             breachSlot = -1;
         }
-        if (swapBackIn >= 0) {
-            if (prevSlot < 0) swapBackIn = -1;
-            else if ((pl.onGround() || !playerNear(mc, cfg.preSwapRange)) && --swapBackIn < 0) {
-                pl.getInventory().selected = prevSlot;
-                prevSlot = -1;
-            }
+        if (swapBackIn >= 0 && prevSlot < 0) swapBackIn = -1;
+        boolean holdMace = !mc.player.onGround() && playerNear(mc, cfg.preSwapRange);
+        if (swapBackIn >= 0 && !holdMace && --swapBackIn < 0 && prevSlot >= 0) {
+            mc.player.getInventory().selected = prevSlot;
+            prevSlot = -1;
         }
         if (cfg.critAssist) critAssist(mc);
         if (mc.screen != null) return;
@@ -157,7 +155,7 @@ public class MaceHelperClient implements ClientModInitializer {
         boolean p = down(mc, cfg.pearlKey);
         boolean e = down(mc, cfg.elytraKey);
         boolean w = down(mc, cfg.windKey);
-        if ((p || e || w || pearlWas || elytraWas || windWas) && queue.isEmpty() && macroWait <= 0) {
+        if (queue.isEmpty() && macroWait <= 0) {
             if (p && !pearlWas) pearlCatch(mc);
             else if (e && !elytraWas && elytraLock == 0) elytraSwap(mc);
             else if (w && !windWas) windJump(mc);
@@ -179,17 +177,10 @@ public class MaceHelperClient implements ClientModInitializer {
         autoMace(mc);
     }
     private void autoMace(Minecraft mc) {
-        Player me = mc.player;
-        if (me.onGround()) {
-            delay = -1;
-            scheduleBack();
-            return;
-        }
-        boolean falling = me.fallDistance >= cfg.minFall && !me.isFallFlying();
-        int maceSlot = findHotbar(mc, Items.MACE);
-        if (falling && cfg.aimAssist && maceSlot >= 0) aimOn = true;
-        double vy = me.getDeltaMovement().y;
-        boolean fast = vy < -1.2;
+        boolean falling = mc.player.fallDistance >= cfg.minFall && !mc.player.onGround()
+                && !mc.player.isFallFlying();
+        if (falling && cfg.aimAssist && (mc.player.getMainHandItem().is(Items.MACE) || findHotbar(mc, Items.MACE) >= 0)) aimOn = true;
+        boolean fast = !mc.player.onGround() && mc.player.getDeltaMovement().y < -1.2;
         LivingEntity target = null;
         if (falling && mc.hitResult instanceof EntityHitResult hit
                 && hit.getEntity() instanceof LivingEntity le && le.isAlive()
@@ -198,15 +189,17 @@ public class MaceHelperClient implements ClientModInitializer {
             target = le;
         }
         boolean wantMace = target != null
-                || (cfg.preSwap && playerNear(mc, cfg.preSwapRange + (fast ? -vy * 3 : 0)));
+                || (!mc.player.onGround() && cfg.preSwap
+                        && playerNear(mc, cfg.preSwapRange + (fast ? -mc.player.getDeltaMovement().y * 3 : 0)));
         if (!wantMace) {
             delay = -1;
             scheduleBack();
             return;
         }
         swapBackIn = -1;
+        int maceSlot = findHotbar(mc, Items.MACE);
         if (maceSlot < 0) return;
-        Inventory inv = me.getInventory();
+        Inventory inv = mc.player.getInventory();
         if (inv.selected != maceSlot) {
             if (!cfg.autoSwap) return;
             if (cfg.swapBack && prevSlot < 0) prevSlot = inv.selected;
@@ -225,8 +218,8 @@ public class MaceHelperClient implements ClientModInitializer {
             delay = -1;
             return;
         }
-        mc.gameMode.attack(me, target);
-        me.swing(InteractionHand.MAIN_HAND);
+        mc.gameMode.attack(mc.player, target);
+        mc.player.swing(InteractionHand.MAIN_HAND);
         delay = -1;
         scheduleBack();
     }
@@ -283,10 +276,9 @@ public class MaceHelperClient implements ClientModInitializer {
         me.xRotO += np - cp;
     }
     private boolean playerNear(Minecraft mc, double range) {
-        double r2 = range * range;
         for (Player p : mc.level.players()) {
             if (p == mc.player || !p.isAlive() || p.isSpectator()) continue;
-            if (mc.player.distanceToSqr(p) <= r2) return true;
+            if (mc.player.distanceToSqr(p) <= range * range) return true;
         }
         return false;
     }
@@ -301,30 +293,24 @@ public class MaceHelperClient implements ClientModInitializer {
     }
     private void critAssist(Minecraft mc) {
         Player pl = mc.player;
-        if (pl.onGround()) {
-            if (critReleased) {
-                mc.options.keySprint.setDown(down(mc, KeyBindingHelper.getBoundKeyOf(mc.options.keySprint).getValue()));
-                critReleased = false;
-            }
-            return;
-        }
-        ItemStack hand = pl.getMainHandItem();
-        boolean ready = pl.fallDistance > 0 && pl.getDeltaMovement().y < 0
-                && (hand.is(Items.MACE) || hand.is(ItemTags.SWORDS))
+        boolean ready = !pl.onGround() && pl.fallDistance > 0 && pl.getDeltaMovement().y < 0
+                && (pl.getMainHandItem().is(Items.MACE) || pl.getMainHandItem().is(ItemTags.SWORDS))
                 && mc.hitResult instanceof EntityHitResult eh && eh.getEntity() instanceof Player;
         if (ready && pl.isSprinting()) {
             pl.setSprinting(false);
             mc.options.keySprint.setDown(false);
             critReleased = true;
+        } else if (critReleased && pl.onGround()) {
+            mc.options.keySprint.setDown(down(mc, KeyBindingHelper.getBoundKeyOf(mc.options.keySprint).getValue()));
+            critReleased = false;
         }
     }
     private boolean down(Minecraft mc, int key) {
         return key > 0 && InputConstants.isKeyDown(mc.getWindow().getWindow(), key);
     }
     private int findHotbar(Minecraft mc, Item item) {
-        Inventory inv = mc.player.getInventory();
         for (int i = 0; i < 9; i++) {
-            if (inv.getItem(i).is(item)) return i;
+            if (mc.player.getInventory().getItem(i).is(item)) return i;
         }
         return -1;
     }
