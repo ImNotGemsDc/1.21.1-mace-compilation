@@ -14,6 +14,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.tags.ItemTags;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.Button;
@@ -30,6 +31,7 @@ import net.minecraft.world.item.ArmorItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
@@ -65,8 +67,8 @@ public class MaceHelperClient implements ClientModInitializer {
         public int windThrowDelay = 0;
         public boolean aimAssist = true;
         public int aimSpeed = 12;
-        public int aimFov = 60;
-        public int aimRange = 5;
+        public int aimFov = 90;
+        public int aimRange = 10;
         public int aimStrength = 50;
         static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
         static Path file() {
@@ -179,7 +181,7 @@ public class MaceHelperClient implements ClientModInitializer {
     private void autoMace(Minecraft mc) {
         boolean falling = mc.player.fallDistance >= cfg.minFall && !mc.player.onGround()
                 && !mc.player.isFallFlying();
-        if (falling && cfg.aimAssist && (mc.player.getMainHandItem().is(Items.MACE) || findHotbar(mc, Items.MACE) >= 0)) aimOn = true;
+        if (falling && cfg.aimAssist && (mc.player.getMainHandItem().is(Items.MACE) || findHotbar(mc, Items.MACE) >= 0)) aimOn = aimSelect(mc);
         boolean fast = !mc.player.onGround() && mc.player.getDeltaMovement().y < -1.2;
         LivingEntity target = null;
         if (falling && mc.hitResult instanceof EntityHitResult hit
@@ -187,6 +189,11 @@ public class MaceHelperClient implements ClientModInitializer {
                 && le.invulnerableTime <= 10
                 && (!cfg.playersOnly || le instanceof Player)) {
             target = le;
+        }
+        boolean predicted = false;
+        if (target == null && falling) {
+            target = predictTarget(mc);
+            predicted = target != null;
         }
         boolean wantMace = target != null
                 || (!mc.player.onGround() && cfg.preSwap
@@ -214,7 +221,7 @@ public class MaceHelperClient implements ClientModInitializer {
             delay = fast ? rng.nextInt(2) : cfg.minDelay + rng.nextInt(Math.max(0, cfg.maxDelay - cfg.minDelay) + 1);
         }
         if (delay-- > 0) return;
-        if (!(mc.hitResult instanceof EntityHitResult ch) || ch.getEntity() != target) {
+        if (!predicted && (!(mc.hitResult instanceof EntityHitResult ch) || ch.getEntity() != target)) {
             delay = -1;
             return;
         }
@@ -223,14 +230,33 @@ public class MaceHelperClient implements ClientModInitializer {
         delay = -1;
         scheduleBack();
     }
+    private LivingEntity predictTarget(Minecraft mc) {
+        Player me = mc.player;
+        Vec3 now = me.getEyePosition();
+        Vec3 eye = now.add(me.getDeltaMovement());
+        Vec3 end = eye.add(me.getViewVector(1f).scale(3.5));
+        PlayerInfo pi = mc.getConnection() == null ? null : mc.getConnection().getPlayerInfo(me.getUUID());
+        int lt = Mth.clamp(Math.round((pi == null ? 0 : pi.getLatency()) / 50f), 1, 6);
+        LivingEntity best = null;
+        double bd = Double.MAX_VALUE;
+        for (Entity e : mc.level.getEntities(me, me.getBoundingBox().inflate(7), x -> x instanceof LivingEntity l
+                && l.isAlive() && l.invulnerableTime <= 10 && (!cfg.playersOnly || x instanceof Player))) {
+            AABB bb = e.getBoundingBox().move((e.getX() - e.xo) * lt, (e.getY() - e.yo) * lt, (e.getZ() - e.zo) * lt).inflate(0.1 + 0.04 * lt);
+            double dx = Math.max(Math.max(bb.minX - now.x, 0), now.x - bb.maxX);
+            double dy = Math.max(Math.max(bb.minY - now.y, 0), now.y - bb.maxY);
+            double dz = Math.max(Math.max(bb.minZ - now.z, 0), now.z - bb.maxZ);
+            if (dx * dx + dy * dy + dz * dz > 9.0) continue;
+            if (bb.clip(eye, end).isEmpty()) continue;
+            double d = e.distanceToSqr(me);
+            if (d < bd) { bd = d; best = (LivingEntity) e; }
+        }
+        return best;
+    }
     private Player aimTarget;
     private double aox, aoy, aoz;
     private float aimNoise = 1f;
-    private void aimFrame(Minecraft mc) {
-        long now = System.nanoTime();
-        float dt = Mth.clamp((now - lastFrameNs) / 50_000_000f, 0.01f, 2f);
-        lastFrameNs = now;
-        if (!aimOn || mc.player == null || mc.level == null || mc.screen != null) { pendY = 0; pendP = 0; return; }
+    private Player aimBp;
+    private boolean aimSelect(Minecraft mc) {
         Player me = mc.player;
         Vec3 eye = me.getEyePosition();
         float cy = me.getYRot(), cp = me.getXRot();
@@ -239,30 +265,42 @@ public class MaceHelperClient implements ClientModInitializer {
         double best = cfg.aimFov;
         for (Player p : mc.level.players()) {
             if (p == me || !p.isAlive() || p.isSpectator() || me.distanceToSqr(p) > r2) continue;
-            Vec3 d = p.position().add(0, p.getBbHeight() * 0.6, 0).subtract(eye);
-            float yaw = (float) (Mth.atan2(d.z, d.x) * 57.29577951308232) - 90f;
-            float pitch = (float) -(Mth.atan2(d.y, Math.sqrt(d.x * d.x + d.z * d.z)) * 57.29577951308232);
+            double dx = p.getX() - eye.x, dy = p.getY() + p.getBbHeight() * 0.6 - eye.y, dz = p.getZ() - eye.z;
+            float yaw = (float) (Mth.atan2(dz, dx) * 57.29577951308232) - 90f;
+            float pitch = (float) -(Mth.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * 57.29577951308232);
             double ang = Math.hypot(Mth.wrapDegrees(yaw - cy), pitch - cp);
             if (ang < best) { best = ang; bp = p; }
         }
-        if (bp == null || (mc.hitResult instanceof EntityHitResult eh && eh.getEntity() instanceof Player)) { pendY = 0; pendP = 0; return; }
-        if (bp != aimTarget) {
+        if (bp != null && bp != aimTarget) {
             aimTarget = bp;
             aox = (rng.nextDouble() - 0.5) * bp.getBbWidth() * 0.5;
             aoz = (rng.nextDouble() - 0.5) * bp.getBbWidth() * 0.5;
             aoy = bp.getBbHeight() * (0.45 + rng.nextDouble() * 0.4);
         }
-        Vec3 d = bp.position().add(aox, aoy, aoz).subtract(eye);
-        float yaw = (float) (Mth.atan2(d.z, d.x) * 57.29577951308232) - 90f;
-        float pitch = (float) -(Mth.atan2(d.y, Math.sqrt(d.x * d.x + d.z * d.z)) * 57.29577951308232);
-        float dy = Mth.wrapDegrees(yaw - cy), dp = pitch - cp;
+        aimBp = bp;
+        return bp != null;
+    }
+    private void aimFrame(Minecraft mc) {
+        if (!aimOn) return;
+        long now = System.nanoTime();
+        float dt = Mth.clamp((now - lastFrameNs) / 50_000_000f, 0.01f, 2f);
+        lastFrameNs = now;
+        Player me = mc.player;
+        Player bp = aimBp;
+        if (me == null || bp == null || !bp.isAlive() || mc.screen != null
+                || (mc.hitResult instanceof EntityHitResult eh && eh.getEntity() instanceof Player)) { pendY = 0; pendP = 0; return; }
+        float cy = me.getYRot(), cp = me.getXRot();
+        double dx = bp.getX() + aox - me.getX(), dy = bp.getY() + aoy - me.getEyeY(), dz = bp.getZ() + aoz - me.getZ();
+        float yaw = (float) (Mth.atan2(dz, dx) * 57.29577951308232) - 90f;
+        float pitch = (float) -(Mth.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * 57.29577951308232);
+        float ddy = Mth.wrapDegrees(yaw - cy), ddp = pitch - cp;
         aimNoise += (0.6f + rng.nextFloat() * 0.8f - aimNoise) * (1f - (float) Math.pow(0.97, dt));
         float max = cfg.aimSpeed * (me.getDeltaMovement().y < -1.2 ? 2f : 1f) * dt;
         float k = (cfg.aimStrength <= 0 ? 50 : Math.min(cfg.aimStrength, 100)) / 50f;
         float ky = 1f - (float) Math.pow(1f - Mth.clamp(0.25f * k * aimNoise, 0f, 0.9f), dt);
         float kp = 1f - (float) Math.pow(1f - Mth.clamp(0.15f * k * aimNoise, 0f, 0.9f), dt);
-        pendY += Mth.clamp(dy * ky, -max, max);
-        pendP += Mth.clamp(dp * kp, -max, max);
+        pendY += Mth.clamp(ddy * ky, -max, max);
+        pendP += Mth.clamp(ddp * kp, -max, max);
         double f = mc.options.sensitivity().get() * 0.6 + 0.2;
         float step = (float) (f * f * f * 1.2);
         float ay = 0f, ap = 0f;
@@ -473,8 +511,8 @@ public class MaceHelperClient implements ClientModInitializer {
                 toggle(i++, "Aim assist", () -> c.aimAssist, v -> c.aimAssist = v);
                 slider(i++, "Fuerza", 10, 100, true, c.aimStrength, v -> c.aimStrength = v.intValue());
                 slider(i++, "Velocidad", 2, 30, true, c.aimSpeed, v -> c.aimSpeed = v.intValue());
-                slider(i++, "FOV", 10, 120, true, c.aimFov, v -> c.aimFov = v.intValue());
-                slider(i++, "Rango", 3, 8, true, c.aimRange, v -> c.aimRange = v.intValue());
+                slider(i++, "FOV", 10, 180, true, c.aimFov, v -> c.aimFov = v.intValue());
+                slider(i++, "Rango", 3, 16, true, c.aimRange, v -> c.aimRange = v.intValue());
             }
             addRenderableWidget(Button.builder(Component.literal("Listo"), b -> onClose())
                     .bounds(width / 2 - 75, height - 26, 150, 20).build());
